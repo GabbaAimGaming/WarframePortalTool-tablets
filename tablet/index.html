@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Warframe Portal Tool (Tablet)</title>
+<!-- ホーム画面に追加したとき単体の画面で開く(PWA。manifest.webmanifest)。色は配色のセカンダリ(web/view.html の THEME の --secondary)。
+     アイコンは tools/make_pwa_icons.py が作る(tablet/icons/) -->
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/apple_180.png">
+<meta name="theme-color" content="#0c1114">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Warframe Portal">
+<!-- タブレット版の入口(2026-11-29)。Web Worker(tablet/worker.js)で Pyodide を起動し、組み立てた画面(PC 版と同じ1枚)を
+     iframe(srcdoc)に入れる。画面の頭に hostShim を差し込み、「/」で始まる fetch と <img> の画像を Worker へ送る(bridge)。
+     中に入れる iframe(シミュレータ)は wfpHost.openFrame で HTML を取り、同じ差し込みをして srcdoc に入れる(web/parts.html の openFrame)。
+     起動するまでは I18N の仕組みが無いので、ここの文は日英を並べて書く。
+     まだ動かないもの: 画像を別のタブで開くリンク(ビルドの画像の「原寸で開く」。Pages に取りに行く)。オフラインで起動できるようにするのは Service Worker(sw.js。画面が出たあとで登録する registerOffline) -->
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #14161c; color: #e6e8ee; font-family: system-ui, sans-serif; }
+  #boot { min-height: 100%; display: grid; place-items: center; }
+  #boot main { max-width: 32rem; padding: 2rem; text-align: center; line-height: 1.7; }
+  #boot h1 { font-size: 1.4rem; margin: 0 0 1rem; }
+  #boot .en { color: #a4a9b8; }
+  #boot .err { color: #ff8a8a; white-space: pre-wrap; }
+  #boot small { display: block; margin-top: 2rem; color: #7d8293; }
+  #ui { display: none; width: 100%; height: 100%; border: 0; }
+</style>
+</head>
+<body>
+<div id="boot">
+  <main>
+    <h1>Warframe Portal Tool</h1>
+    <p id="step">起動しています…</p>
+    <p class="en" id="step-en">Starting…</p>
+    <p class="err" id="error" hidden></p>
+    <small>非公式のファンツールです / Unofficial fan tool. Digital Extremes Ltd. とは関係ありません。</small>
+  </main>
+</div>
+<iframe id="ui" title="Warframe Portal Tool"></iframe>
+<script>
+"use strict";
+// 起動の段階の表示(worker.js の progress の step)
+const STEPS = {
+  pyodide: ["Python を読み込んでいます(初回は時間がかかります)…", "Loading Python (the first time takes a while)…"],
+  files: ["ツールのファイルを読み込んでいます…", "Loading the tool files…"],
+  data: ["保存したデータを読み込んでいます…", "Loading your saved data…"],
+  python: ["準備しています…", "Getting ready…"],
+};
+// 画面(と中に入れる iframe)の頭に差し込む処理。toString() で文字にして差し込むので、この関数の外の変数は使わない
+// - fetch: 「/」で始まるものは親(このページ)の bridge へ。ほかの URL はそのまま
+// - 画像: 「/」で始まる <img> の src(スクリプトで入れたもの・マークアップに書いたもの)は bridge で取って blob の URL に差し替える
+//   (同じ URL は1回だけ取る。取れなければ error のイベントを出す = 読めなければ消すなどの処理がそのまま動く)
+// - wfpHost.openFrame: 中に入れる iframe の HTML を bridge で取り、同じ差し込みをして srcdoc に入れる
+function hostShim() {
+  const bridge = (url, init) => top.wfpBridge(url, init || {});
+  const local = url => typeof url === "string" && url.charAt(0) === "/" && url.charAt(1) !== "/";
+  const realFetch = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    const url = typeof input === "string" ? input : (input && input.url) || "";
+    return local(url) ? bridge(url, init) : realFetch(input, init);
+  };
+  const srcProp = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
+  const blobs = new Map();
+  const blobOf = url => {
+    if (!blobs.has(url)) {
+      blobs.set(url, bridge(url).then(res => { if (!res.ok) throw new Error("HTTP " + res.status); return res.blob(); })
+        .then(blob => URL.createObjectURL(blob)));
+    }
+    return blobs.get(url);
+  };
+  const swap = (img, url) => {
+    img.dataset.hostSrc = url;
+    blobOf(url).then(blobUrl => { if (img.dataset.hostSrc === url) srcProp.set.call(img, blobUrl); },
+      () => { blobs.delete(url); if (img.dataset.hostSrc === url) img.dispatchEvent(new Event("error")); });
+  };
+  Object.defineProperty(HTMLImageElement.prototype, "src", {
+    configurable: true, enumerable: srcProp.enumerable,
+    get() { return srcProp.get.call(this); },
+    set(value) {
+      const url = String(value);
+      if (local(url)) return swap(this, url);
+      delete this.dataset.hostSrc;
+      srcProp.set.call(this, value);
+    },
+  });
+  const scan = node => {
+    if (node.nodeType !== 1) return;
+    const imgs = node.tagName === "IMG" ? [node] : node.querySelectorAll("img[src^='/']");
+    imgs.forEach(img => {
+      const url = img.getAttribute("src");
+      if (!local(url)) return;
+      img.removeAttribute("src");  // Pages に取りに行かせない(src が無くなるだけでは error は出ない)
+      swap(img, url);
+    });
+  };
+  new MutationObserver(list => list.forEach(m => (m.type === "attributes" ? scan(m.target) : m.addedNodes.forEach(scan))))
+    .observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ["src"] });
+  window.wfpHost = {
+    openFrame(frame, url) {
+      bridge(url).then(res => { if (!res.ok) throw new Error("HTTP " + res.status); return res.text(); })
+        .then(html => { frame.srcdoc = top.wfpWithShim(html); })
+        .catch(err => console.warn("openFrame", url, err));
+    },
+  };
+}
+const HOST_SHIM = "<script>(" + hostShim.toString() + ")();<\/script>";
+window.wfpWithShim = html => html.replace(/<head([^>]*)>/i, m => m + HOST_SHIM);
+
+const worker = new Worker("worker.js", { type: "module" });
+const waiting = new Map();
+let nextId = 1;
+
+function showStep(step) {
+  const [ja, en] = STEPS[step] || [step, step];
+  document.getElementById("step").textContent = ja;
+  document.getElementById("step-en").textContent = en;
+}
+
+function showError(text) {
+  const el = document.getElementById("error");
+  el.textContent = "起動できませんでした / Could not start:\n" + text;
+  el.hidden = false;
+}
+
+function ask(msg, transfer) {
+  const id = nextId++;
+  return new Promise((resolve, reject) => {
+    waiting.set(id, { resolve, reject });
+    worker.postMessage({ ...msg, id }, transfer || []);
+  });
+}
+
+worker.onmessage = event => {
+  const msg = event.data || {};
+  if (msg.kind === "progress") return showStep(msg.step);
+  if (msg.kind === "failed") return showError(msg.error);
+  if (msg.kind === "ready") return openUi(msg.note);
+  const job = waiting.get(msg.id);
+  if (!job) return;
+  waiting.delete(msg.id);
+  if (msg.error) job.reject(new Error(msg.error)); else job.resolve(msg);
+};
+worker.onerror = event => showError(event.message || "worker error");
+
+// 画面の fetch の行き先: Worker の Python(tablet/app.py の handle)に渡して Response にする
+window.wfpBridge = async (url, init) => {
+  const body = init.body === undefined || init.body === null ? null : await new Response(init.body).arrayBuffer();
+  const headers = Object.fromEntries(new Headers(init.headers || {}).entries());
+  const res = await ask({ kind: "api", method: init.method || "GET", url, headers, body }, body ? [body] : []);
+  return new Response(res.body, { status: res.status, headers: { "Content-Type": res.ctype } });
+};
+
+async function openUi(note) {
+  if (note) console.warn(note);
+  try {
+    const { html } = await ask({ kind: "ui" });
+    const frame = document.getElementById("ui");
+    frame.srcdoc = wfpWithShim(html);
+    frame.style.display = "block";
+    document.getElementById("boot").style.display = "none";
+    registerOffline();
+  } catch (err) {
+    showError(String(err.message || err));
+  }
+}
+
+// 電波が無くても起動できるように Service Worker(sw.js)を登録する。画面が出たあとで呼ぶ。使えない・失敗しても今までどおり動かす
+function registerOffline() {
+  if (!("serviceWorker" in navigator)) return;
+  navigator.serviceWorker.register("sw.js").catch(err => console.warn("Service Worker:", err));
+}
+
+// ブラウザに「このサイトのデータを消さないで」と頼む(断られても動く)
+if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+</script>
+</body>
+</html>
